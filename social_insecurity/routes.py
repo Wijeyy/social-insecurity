@@ -1,16 +1,73 @@
+# routes.py
 """Provides all routes for the Social Insecurity application.
 
 This file contains the routes for the application. It is imported by the social_insecurity package.
 It also contains the SQL queries used for communicating with the database.
 """
 
+import os
 from pathlib import Path
+from datetime import datetime
 
-from flask import current_app as app
-from flask import flash, redirect, render_template, send_from_directory, url_for
+from flask import (
+    current_app as app,
+    flash,
+    redirect,
+    render_template,
+    send_from_directory,
+    url_for,
+    request,
+    abort,
+)
+from werkzeug.utils import secure_filename
+import bleach
 
 from social_insecurity import sqlite
 from social_insecurity.forms import CommentsForm, FriendsForm, IndexForm, PostForm, ProfileForm
+
+
+# ----------------------------
+# XSS HARDENING HELPERS (only XSS-related)
+# ----------------------------
+
+# Allow only a tiny safe subset of HTML in text fields.
+# If you prefer plain text only, you can set ALLOWED_TAGS = [] and ALLOWED_ATTRS = {}
+ALLOWED_TAGS = ["b", "i", "em", "strong", "a", "p", "ul", "ol", "li", "br"]
+ALLOWED_ATTRS = {"a": ["href", "rel", "target"]}
+
+def sanitize_user_html(raw: str) -> str:
+    """Sanitize user-submitted text to a small safe subset before storing."""
+    if not raw:
+        return ""
+    return bleach.clean(raw, tags=ALLOWED_TAGS, attributes=ALLOWED_ATTRS, strip=True)
+
+# Uploads: allow common bitmap formats only (SVG can contain script/CSS).
+ALLOWED_IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "gif"}
+
+def _allowed_image_ext(filename: str) -> bool:
+    if "." not in filename:
+        return False
+    ext = filename.rsplit(".", 1)[-1].lower()
+    return ext in ALLOWED_IMAGE_EXTENSIONS
+
+def _save_image(file_storage):
+    """Save an uploaded image safely; returns saved filename or None."""
+    if not file_storage or not getattr(file_storage, "filename", ""):
+        return None
+
+    filename = secure_filename(file_storage.filename)  # neutralize path traversal / bad chars
+    if not _allowed_image_ext(filename):
+        abort(400, "Unsupported image type")
+
+    # Light MIME check (defense-in-depth)
+    if not (file_storage.mimetype and file_storage.mimetype.startswith("image/")):
+        abort(400, "Invalid image upload")
+
+    upload_dir = Path(app.instance_path) / app.config["UPLOADS_FOLDER_PATH"]
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    dst = upload_dir / filename
+    file_storage.save(dst)
+    return filename
 
 
 @app.route("/", methods=["GET", "POST"])
@@ -43,9 +100,15 @@ def index():
             return redirect(url_for("stream", username=login_form.username.data))
 
     elif register_form.is_submitted() and register_form.submit.data:
+        # XSS: sanitize strings that will later be displayed
+        safe_username = sanitize_user_html(register_form.username.data)
+        safe_first = sanitize_user_html(register_form.first_name.data)
+        safe_last = sanitize_user_html(register_form.last_name.data)
+        safe_password = register_form.password.data  # not displayed; no need to sanitize
+
         insert_user = f"""
             INSERT INTO Users (username, first_name, last_name, password)
-            VALUES ('{register_form.username.data}', '{register_form.first_name.data}', '{register_form.last_name.data}', '{register_form.password.data}');
+            VALUES ('{safe_username}', '{safe_first}', '{safe_last}', '{safe_password}');
             """
         sqlite.query(insert_user)
         flash("User successfully created!", category="success")
@@ -71,13 +134,17 @@ def stream(username: str):
     user = sqlite.query(get_user, one=True)
 
     if post_form.is_submitted():
+        # XSS: sanitize text content
+        safe_content = sanitize_user_html(post_form.content.data)
+
+        # XSS: save image safely (no SVG, safe filename)
+        saved_filename = None
         if post_form.image.data:
-            path = Path(app.instance_path) / app.config["UPLOADS_FOLDER_PATH"] / post_form.image.data.filename
-            post_form.image.data.save(path)
+            saved_filename = _save_image(post_form.image.data)
 
         insert_post = f"""
             INSERT INTO Posts (u_id, content, image, creation_time)
-            VALUES ({user["id"]}, '{post_form.content.data}', '{post_form.image.data.filename}', CURRENT_TIMESTAMP);
+            VALUES ({user["id"]}, '{safe_content}', '{saved_filename or ""}', CURRENT_TIMESTAMP);
             """
         sqlite.query(insert_post)
         return redirect(url_for("stream", username=username))
@@ -85,7 +152,9 @@ def stream(username: str):
     get_posts = f"""
          SELECT p.*, u.*, (SELECT COUNT(*) FROM Comments WHERE p_id = p.id) AS cc
          FROM Posts AS p JOIN Users AS u ON u.id = p.u_id
-         WHERE p.u_id IN (SELECT u_id FROM Friends WHERE f_id = {user["id"]}) OR p.u_id IN (SELECT f_id FROM Friends WHERE u_id = {user["id"]}) OR p.u_id = {user["id"]}
+         WHERE p.u_id IN (SELECT u_id FROM Friends WHERE f_id = {user["id"]})
+            OR p.u_id IN (SELECT f_id FROM Friends WHERE u_id = {user["id"]})
+            OR p.u_id = {user["id"]}
          ORDER BY p.creation_time DESC;
         """
     posts = sqlite.query(get_posts)
@@ -109,9 +178,11 @@ def comments(username: str, post_id: int):
     user = sqlite.query(get_user, one=True)
 
     if comments_form.is_submitted():
+        # XSS: sanitize comment text
+        safe_comment = sanitize_user_html(comments_form.comment.data)
         insert_comment = f"""
             INSERT INTO Comments (p_id, u_id, comment, creation_time)
-            VALUES ({post_id}, {user["id"]}, '{comments_form.comment.data}', CURRENT_TIMESTAMP);
+            VALUES ({post_id}, {user["id"]}, '{safe_comment}', CURRENT_TIMESTAMP);
             """
         sqlite.query(insert_comment)
 
@@ -150,10 +221,13 @@ def friends(username: str):
     user = sqlite.query(get_user, one=True)
 
     if friends_form.is_submitted():
+        # XSS: sanitize username field before using/storing/displaying anywhere
+        safe_friend_username = sanitize_user_html(friends_form.username.data)
+
         get_friend = f"""
             SELECT *
             FROM Users
-            WHERE username = '{friends_form.username.data}';
+            WHERE username = '{safe_friend_username}';
             """
         friend = sqlite.query(get_friend, one=True)
         get_friends = f"""
@@ -167,7 +241,7 @@ def friends(username: str):
             flash("User does not exist!", category="warning")
         elif friend["id"] == user["id"]:
             flash("You cannot be friends with yourself!", category="warning")
-        elif friend["id"] in [friend["f_id"] for friend in friends]:
+        elif friend["id"] in [f["f_id"] for f in friends]:
             flash("You are already friends with this user!", category="warning")
         else:
             insert_friend = f"""
@@ -203,11 +277,19 @@ def profile(username: str):
     user = sqlite.query(get_user, one=True)
 
     if profile_form.is_submitted():
+        # XSS: sanitize all text fields that will be displayed later
+        edu = sanitize_user_html(profile_form.education.data)
+        emp = sanitize_user_html(profile_form.employment.data)
+        music = sanitize_user_html(profile_form.music.data)
+        movie = sanitize_user_html(profile_form.movie.data)
+        nationality = sanitize_user_html(profile_form.nationality.data)
+        birthday = sanitize_user_html(profile_form.birthday.data)  # in schema it is DATE but stored/displayed as text
+
         update_profile = f"""
             UPDATE Users
-            SET education='{profile_form.education.data}', employment='{profile_form.employment.data}',
-                music='{profile_form.music.data}', movie='{profile_form.movie.data}',
-                nationality='{profile_form.nationality.data}', birthday='{profile_form.birthday.data}'
+            SET education='{edu}', employment='{emp}',
+                music='{music}', movie='{movie}',
+                nationality='{nationality}', birthday='{birthday}'
             WHERE username='{username}';
             """
         sqlite.query(update_profile)
@@ -218,5 +300,6 @@ def profile(username: str):
 
 @app.route("/uploads/<string:filename>")
 def uploads(filename):
-    """Provides an endpoint for serving uploaded files."""
+    """Provides an endpoint for serving uploaded files (images only)."""
+    # Files were saved with secure_filename into a fixed uploads dir.
     return send_from_directory(Path(app.instance_path) / app.config["UPLOADS_FOLDER_PATH"], filename)
